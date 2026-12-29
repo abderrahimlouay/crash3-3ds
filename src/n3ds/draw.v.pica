@@ -1,0 +1,31 @@
+; position: xy in input units; texture coordinate: xy in input units
+.fvec projection[2]
+.fvec texture
+.constf constants(0.0, 1.0, 0.00392156862745098, 0.5)
+.alias zeros constants.xxxx
+.alias ones constants.yyyy
+
+.out out_position position
+.out out_texcoord texcoord0
+.out out_color color
+
+.alias in_position v0
+.alias in_texcoord v1
+.alias in_color v2
+
+.proc main
+    mov r0.xy, in_position.xy
+    mov r0.z, zeros.x
+    mov r0.w, ones.x
+    dp4 out_position.x, projection[0], r0
+    dp4 out_position.y, projection[1], r0
+    mov out_position.z, -constants.w
+    mov out_position.w, ones.x
+    mov r1.xy, in_texcoord.xy
+    mul r1.xy, texture.xy, r1.xy
+    add r1.xy, texture.zw, r1.xy
+    mov out_texcoord.xy, r1.xy
+    mov out_texcoord.zw, zeros.xx
+    mul out_color, constants.zzzz, in_color
+    end
+.end

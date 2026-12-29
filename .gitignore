@@ -1,0 +1,11 @@
+build*/
+disks/
+generated/
+memcards/
+__pycache__/
+*.bin
+*.BIN
+*.cue
+*.3dsx
+*.cia
+*.mcr

@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.20)
+project(crash3_3ds C ASM)
+get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_EXTENSIONS ON)
+set(CMAKE_C_FLAGS_RELEASE "-O2")
+add_compile_options(-fno-strict-aliasing -ffunction-sections -fdata-sections)
+
+file(GLOB GENERATED CONFIGURE_DEPENDS ${ROOT}/generated/*.c)
+if(NOT GENERATED)
+    message(FATAL_ERROR "Run ./build-pc.sh first: it translates the game from your disc")
+endif()
+file(GLOB PSX CONFIGURE_DEPENDS ${ROOT}/src/psx/*.c)
+add_executable(crash3 ${GENERATED} ${PSX}
+    ${ROOT}/src/n3ds/audio.c ${ROOT}/src/n3ds/gpu.c ${ROOT}/src/n3ds/main.c
+    ${ROOT}/src/n3ds/texcache.c ${ROOT}/src/n3ds/video.c)
+set_source_files_properties(${GENERATED} PROPERTIES COMPILE_OPTIONS -w)
+set_source_files_properties(${ROOT}/src/psx/spu.c ${ROOT}/src/psx/gte.c ${ROOT}/src/n3ds/video.c PROPERTIES COMPILE_OPTIONS -O3)
+target_link_options(crash3 PRIVATE -Wl,--gc-sections)
+target_link_libraries(crash3 PRIVATE citro3d ctru m)
+
+ctr_add_shader_library(draw_shader ${ROOT}/src/n3ds/draw.v.pica)
+dkp_add_embedded_binary_library(shader_data draw_shader)
+target_link_libraries(crash3 PRIVATE shader_data)
+ctr_generate_smdh(crash3.smdh NAME "Crash 3" DESCRIPTION "Needs your own disc image" AUTHOR "crash3-3ds" VERSION "0.1")
+ctr_create_3dsx(crash3 SMDH crash3.smdh)
