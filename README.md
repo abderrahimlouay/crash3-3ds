@@ -11,7 +11,7 @@ Early work in progress.
 | | |
 |---|---|
 | PC test build | Intro, title screen, new game, warp room and Toad Village work |
-| 3DS build | Compiles; **not yet tested on a real console**, speed unknown |
+| 3DS build | Runs in the Azahar emulator up to a level; **not yet confirmed on a real console**, speed there unknown |
 | Sound | Written, not yet checked by ear |
 | Saving | Written, not yet tested |
 | Other levels | Not yet tested |

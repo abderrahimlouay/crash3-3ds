@@ -30,8 +30,8 @@ struct Cpu {
 };
 
 extern struct Cpu cpu;
-extern u8 ram[RAM_SIZE + 16];
-extern u8 scratchpad[1024 + 16];
+extern u8 ram[RAM_SIZE + 16 + 1024 + 16]; // and the scratchpad
+#define scratchpad (ram + RAM_SIZE + 16)
 
 // Memory (mem.c). Little endian hosts only.
 u32 io_read(u32 address, int size);

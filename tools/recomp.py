@@ -679,6 +679,8 @@ class Writer:
             out.append('    u32 late;')
         if 'taken' in text:
             out.append('    int taken;')
+        if 'READ' in text or 'WRITE' in text:
+            out.append('    MEMORY;')
         out.append('')
         if self.members:
             out.insert(0, '#define SAVE() do { %s } while (0)' % ' '.join('R(%d) = %s;' % (i, r(i)) for i in range(1, 32) if self.used >> i & 1))

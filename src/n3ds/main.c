@@ -103,8 +103,10 @@ static void measure(uint64_t busy, int picture)
         memcpy(history + history_length, line, (size_t)length);
         history_length += (size_t)length;
     }
-    if (seconds % 15 == 0)
+    if (seconds % 15 == 0) {
+        save_history(); // in case the game does not end properly
         printf("speed %u%%, cpu %.1f ms\n", (unsigned)(vblanks * (uint64_t)VBLANK_US * 100 / (now - started)), busy_sum / 1000.0 / vblanks);
+    }
     started = now;
     busy_sum = busy_max = 0;
     vblanks = pictures = 0;

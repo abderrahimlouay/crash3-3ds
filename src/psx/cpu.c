@@ -6,8 +6,7 @@
 #include <stdlib.h>
 
 struct Cpu cpu;
-u8 ram[RAM_SIZE + 16];
-u8 scratchpad[1024 + 16];
+u8 ram[RAM_SIZE + 16 + 1024 + 16];
 u64 cpu_interpreted;
 
 _Noreturn void cpu_fatal(const char* format, ...)
