@@ -65,10 +65,39 @@ static s32 matrix(int base, int row, int column)
     return i & 1 ? HI16(C[base + i / 2]) : LO16(C[base + i / 2]);
 }
 
+// Without the overflow checks, when the translation is too small for any.
+static int is_small(int translation)
+{
+    return ((C[translation] + 0x40000000) | (C[translation + 1] + 0x40000000) | (C[translation + 2] + 0x40000000)) < 0x80000000u;
+}
+
+#define ROWS(m, v0, v1, v2)                                                                         \
+    s64 a = (s64)LO16((m)[0]) * v0 + (s64)HI16((m)[0]) * v1 + (s64)LO16((m)[1]) * v2;               \
+    s64 b = (s64)HI16((m)[1]) * v0 + (s64)LO16((m)[2]) * v1 + (s64)HI16((m)[2]) * v2;               \
+    s64 c = (s64)LO16((m)[3]) * v0 + (s64)HI16((m)[3]) * v1 + (s64)LO16((m)[4]) * v2
+
 static void transform(int base, const s32* v, int translation, int shift, int lm)
 {
     int i;
 
+    if (translation < 0 || is_small(translation)) {
+        const u32* m = &C[base];
+        s16 v0 = (s16)v[0], v1 = (s16)v[1], v2 = (s16)v[2];
+        ROWS(m, v0, v1, v2);
+
+        if (translation >= 0) {
+            a += (s64)(s32)C[translation] << 12;
+            b += (s64)(s32)C[translation + 1] << 12;
+            c += (s64)(s32)C[translation + 2] << 12;
+        }
+        D[25] = (u32)(a >> shift);
+        D[26] = (u32)(b >> shift);
+        D[27] = (u32)(c >> shift);
+        set_ir(1, (s32)D[25], lm);
+        set_ir(2, (s32)D[26], lm);
+        set_ir(3, (s32)D[27], lm);
+        return;
+    }
     for (i = 0; i < 3; i++) {
         s64 sum = translation < 0 ? 0 : (s64)(s32)C[translation + i] << 12;
 
@@ -124,7 +153,7 @@ static u32 divide(u32 h, u32 z)
     u = unr[(d - 0x7FC0) >> 7] + 0x101u;
     d = (0x2000080 - d * u) >> 8;
     d = (0x80 + d * u) >> 8;
-    n = (n * d + 0x8000) >> 16;
+    n = (n * d + 0x8000) >> 16; // d fits 17 bits, n 32
     return n > 0x1FFFF ? 0x1FFFF : (u32)n;
 }
 
@@ -144,7 +173,18 @@ static void project(int i, int shift, int lm, int last)
     int k;
 
     load_vector(i, v);
-    for (k = 0; k < 3; k++) {
+    if (is_small(5)) {
+        s16 v0 = (s16)v[0], v1 = (s16)v[1], v2 = (s16)v[2];
+        ROWS(C, v0, v1, v2);
+
+        a += (s64)(s32)C[5] << 12;
+        b += (s64)(s32)C[6] << 12;
+        c += (s64)(s32)C[7] << 12;
+        D[25] = (u32)(a >> shift);
+        D[26] = (u32)(b >> shift);
+        D[27] = (u32)(c >> shift);
+        z = c;
+    } else for (k = 0; k < 3; k++) {
         s64 sum = (s64)(s32)C[5 + k] << 12;
 
         sum = check44(k + 1, sum + (s64)matrix(0, k, 0) * v[0]);
@@ -227,6 +267,183 @@ static void cue(u32 colour, int shift, int lm)
     push_colour();
 }
 
+// Perspective transformation as games use it (12 bit shift, no lower limit for
+// IR), for count vertices. The matrix products fit 32 bits when the coordinates
+// are below 0x4000: the rest is left to project().
+static int project_fast(int count)
+{
+    const s32 m0 = (s32)C[0], m1 = (s32)C[1], m2 = (s32)C[2], m3 = (s32)C[3], m4 = (s32)C[4];
+    const s32 tx = (s32)C[5], ty = (s32)C[6], tz = (s32)C[7];
+    const s32 ofx = (s32)C[24], ofy = (s32)C[25];
+    const u32 h = (u16)C[26];
+    u32 bad = 0, flags = 0;
+    s32 a = 0, b = 0, c = 0, ir1 = 0, ir2 = 0;
+    u32 q = 0;
+    int i;
+
+    for (i = 0; i < count; i++)
+        bad |= (u32)(LO16(D[i * 2]) + 0x4000) | (u32)(HI16(D[i * 2]) + 0x4000) | (u32)(LO16(D[i * 2 + 1]) + 0x4000);
+    if (bad >= 0x8000 || !is_small(5))
+        return 0;
+    for (i = 0; i < count; i++) {
+        const s32 xy = (s32)D[i * 2];
+        const s32 v0 = LO16(xy), v1 = HI16(xy), v2 = LO16(D[i * 2 + 1]);
+        s64 x, y;
+        s32 px, py;
+        u32 z;
+
+        a = tx + (LO16(m0) * v0 + HI16(m0) * v1 + LO16(m1) * v2 >> 12);
+        b = ty + (HI16(m1) * v0 + LO16(m2) * v1 + HI16(m2) * v2 >> 12);
+        c = tz + (LO16(m3) * v0 + HI16(m3) * v1 + LO16(m4) * v2 >> 12);
+        ir1 = a;
+        ir2 = b;
+        if ((s16)a != a) {
+            ir1 = a < 0 ? -0x8000 : 0x7FFF;
+            flags |= 1u << F_IR1;
+        }
+        if ((s16)b != b) {
+            ir2 = b < 0 ? -0x8000 : 0x7FFF;
+            flags |= 1u << F_IR2;
+        }
+        if ((s16)c != c)
+            flags |= 1u << F_IR3;
+        z = (u32)c;
+        if (z > 0xFFFF) {
+            z = c < 0 ? 0 : 0xFFFF;
+            flags |= 1u << F_SZ;
+        }
+        D[16] = D[17];
+        D[17] = D[18];
+        D[18] = D[19];
+        D[19] = z;
+        if (h >= z * 2) {
+            flags |= 1u << F_DIV;
+            q = 0x1FFFF;
+        } else {
+            const int shift = __builtin_clz(z) - 16;
+            u32 d = z << shift;
+            const u32 u = unr[(d - 0x7FC0) >> 7] + 0x101u;
+
+            d = (0x2000080 - d * u) >> 8;
+            d = (0x80 + d * u) >> 8;
+            q = (u32)(((u64)(h << shift) * d + 0x8000) >> 16);
+            q = q > 0x1FFFF ? 0x1FFFF : q;
+        }
+        x = (s64)(s32)q * ir1 + ofx;
+        y = (s64)(s32)q * ir2 + ofy;
+        if ((s32)x != x)
+            flags |= x < 0 ? 1u << F_MAC0_NEG : 1u << F_MAC0_POS;
+        if ((s32)y != y)
+            flags |= y < 0 ? 1u << F_MAC0_NEG : 1u << F_MAC0_POS;
+        px = (s32)(x >> 16);
+        py = (s32)(y >> 16);
+        if ((u32)(px + 0x400) > 0x7FF) {
+            px = px < 0 ? -0x400 : 0x3FF;
+            flags |= 1u << F_SX;
+        }
+        if ((u32)(py + 0x400) > 0x7FF) {
+            py = py < 0 ? -0x400 : 0x3FF;
+            flags |= 1u << F_SY;
+        }
+        D[12] = D[13];
+        D[13] = D[14];
+        D[14] = (u16)px | (u32)py << 16;
+    }
+    D[25] = (u32)a;
+    D[26] = (u32)b;
+    D[27] = (u32)c;
+    D[9] = (u32)ir1;
+    D[10] = (u32)ir2;
+    D[11] = (u32)((s16)c == c ? c : c < 0 ? -0x8000 : 0x7FFF);
+    flag = flags;
+    D[8] = (u32)limit((s32)(mac0((s64)(s32)q * LO16(C[27]) + (s32)C[28]) >> 12), 0, 0x1000, F_IR0);
+    C[31] = flag & 0x7F87E000 ? flag | 0x80000000 : flag;
+    return 1;
+}
+
+// The most frequent commands, called directly by recompiled code.
+void gte_rtps(void)
+{
+    cpu.where |= 1;
+    if (!project_fast(1))
+        gte_command(0x0080001);
+    cpu.where &= ~1u;
+}
+
+void gte_rtpt(void)
+{
+    cpu.where |= 1;
+    if (!project_fast(3))
+        gte_command(0x0080030);
+    cpu.where &= ~1u;
+}
+
+static void average(s32 scale, u32 sum)
+{
+    const s64 v = (s64)scale * (s32)sum;
+    s32 z = (s32)(v >> 12);
+
+    flag = 0;
+    if ((s32)v != v)
+        mac0(v);
+    D[24] = (u32)v;
+    if ((u32)z > 0xFFFF)
+        z = limit(z, 0, 0xFFFF, F_SZ);
+    D[7] = (u32)z;
+    C[31] = flag & 0x7F87E000 ? flag | 0x80000000 : flag;
+}
+
+void gte_avsz3(void) { average((s16)C[29], D[17] + D[18] + D[19]); }
+void gte_avsz4(void) { average((s16)C[30], D[16] + D[17] + D[18] + D[19]); }
+
+// Three colours towards the far colour, with a 12 bit shift and lm 0.
+void gte_dpct(void)
+{
+    const s32 weight = LO16(D[8]);
+    int i, k;
+
+    cpu.where |= 1;
+    if (!is_small(21)) {
+        gte_command(0x018002A);
+        return;
+    }
+    flag = 0;
+    for (i = 0; i < 3; i++) {
+        const u32 colour = D[20];
+        u32 out = D[6] & 0xFF000000;
+
+        for (k = 0; k < 3; k++) {
+            const s32 c = (s32)(colour >> (k * 8) & 255);
+            s32 v = (s32)C[21 + k] - (c << 4);
+            s32 mac;
+
+            if ((s16)v != v)
+                v = limit(v, -0x8000, 0x7FFF, F_IR1 - k);
+            mac = (c << 16) + v * weight >> 12;
+            D[25 + k] = (u32)mac;
+            D[9 + k] = (u32)((s16)mac == mac ? mac : limit(mac, -0x8000, 0x7FFF, F_IR1 - k));
+            mac >>= 4;
+            if ((u32)mac > 255)
+                mac = limit(mac, 0, 255, F_R - k);
+            out |= (u32)mac << (k * 8);
+        }
+        D[20] = D[21];
+        D[21] = D[22];
+        D[22] = out;
+    }
+    C[31] = flag & 0x7F87E000 ? flag | 0x80000000 : flag;
+    cpu.where &= ~1u;
+}
+
+void gte_nclip(void)
+{
+    const s32 y0 = HI16(D[12]), y1 = HI16(D[13]), y2 = HI16(D[14]);
+    const s64 v = (s64)LO16(D[12]) * (y1 - y2) + (s64)LO16(D[13]) * (y2 - y0) + (s64)LO16(D[14]) * (y0 - y1);
+
+    D[24] = (u32)v;
+    C[31] = (s32)v == v ? 0 : 0x80000000 | (v < 0 ? 1u << F_MAC0_NEG : 1u << F_MAC0_POS);
+}
+
 void gte_command(u32 op)
 {
     int shift = (op >> 19 & 1) * 12;
@@ -235,6 +452,7 @@ void gte_command(u32 op)
     s32 v[3];
     s64 w[3];
 
+    cpu.where |= 1;
     flag = 0;
     switch (op & 63) {
     case 0x01: project(0, shift, lm, 1); break;
@@ -334,6 +552,7 @@ void gte_command(u32 op)
     if (flag & 0x7F87E000)
         flag |= 0x80000000;
     C[31] = flag;
+    cpu.where &= ~1u;
 }
 
 u32 gte_read_data(int i)

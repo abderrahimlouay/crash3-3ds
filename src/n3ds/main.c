@@ -25,12 +25,72 @@ static size_t history_length;
 
 uint64_t sys_time_us(void) { return (uint64_t)((double)svcGetSystemTick() / CPU_TICKS_PER_USEC); }
 
+// ---- profiler: what runs, looked at about a thousand times a second
+
+enum { AT_VBLANK = 1, AT_REST }; // in host_at, 0 is the game
+
+static volatile u32 host_at;
+static struct { u32 where, count; } samples[1024]; // by hash
+static u32 sampled, sampled_vblank;
+
+static void profile(void* unused)
+{
+    while (1) {
+        u32 at;
+
+        svcSleepThread(1000000);
+        at = host_at;
+        if (at == AT_REST)
+            continue;
+        sampled++;
+        if (at == AT_VBLANK) {
+            sampled_vblank++;
+        } else {
+            // Drawing shows as 2, 12, 22... by its stage.
+            u32 where = cpu.where & 2 ? drawing_stage << 4 | 2 : cpu.where;
+            u32 i = where * 0x9E3779B1u >> 22;
+            int tries = 0;
+
+            while (samples[i].count != 0 && samples[i].where != where && tries++ < 16)
+                i = (i + 1) & 1023;
+            if (samples[i].count == 0 || samples[i].where == where) {
+                samples[i].where = where;
+                samples[i].count++;
+            }
+        }
+    }
+}
+
+// The functions that take the most time, in tenths of a percent.
+static void save_profile(FILE* file)
+{
+    static u8 taken[1024];
+    int n, i;
+
+    if (sampled == 0)
+        return;
+    memset(taken, 0, sizeof(taken));
+    fprintf(file, "\nprofile: %lu samples, vblank %lu\n", (unsigned long)sampled, (unsigned long)(sampled_vblank * 1000ull / sampled));
+    for (n = 0; n < 60; n++) {
+        int best = -1;
+
+        for (i = 0; i < 1024; i++)
+            if (!taken[i] && samples[i].count != 0 && (best < 0 || samples[i].count > samples[best].count))
+                best = i;
+        if (best < 0)
+            break;
+        taken[best] = 1;
+        fprintf(file, "%08lx %lu\n", (unsigned long)samples[best].where, (unsigned long)(samples[best].count * 1000ull / sampled));
+    }
+}
+
 static void save_history(void)
 {
     FILE* file = fopen("perf.txt", "w");
 
     if (file != NULL) {
         fwrite(history, 1, history_length, file);
+        save_profile(file);
         fclose(file);
     }
 }
@@ -95,10 +155,10 @@ static void measure(uint64_t busy, int picture)
     if (now - started < 1000000)
         return;
     // vb: 50 is full speed. cpu: the game's work for each 20 ms vblank.
-    length = snprintf(line, sizeof(line), "%4u: speed %3u%%  pictures %2u  cpu %5.1f max %5.1f (gpu wait %4.1f)  gpu %5.1f  tris %5u  new tex %3u  interp %6u  snd %2u%% core %d  missed %u\n",
+    length = snprintf(line, sizeof(line), "%4u: speed %3u%%  pictures %2u  cpu %5.1f max %5.1f (gpu wait %4.1f)  gpu %5.1f  tris %5u  new tex %3u  interp %6u  snd %2u%% core %d  missed %u  disc waits %u\n",
         seconds++, (unsigned)(vblanks * (uint64_t)VBLANK_US * 100 / (now - started)), pictures, busy_sum / 1000.0 / vblanks, busy_max / 1000.0,
         (gpu_waited - waited_before) / 1000.0 / vblanks, pictures ? drawing / pictures : 0, pictures ? (video_triangles - triangles_before) / pictures : 0,
-        texcache_decoded - decoded_before, (unsigned)((cpu_interpreted - interpreted_before) / vblanks), audio_percent, audio_core, video_missed);
+        texcache_decoded - decoded_before, (unsigned)((cpu_interpreted - interpreted_before) / vblanks), audio_percent, audio_core, video_missed, disc_waits);
     if (length > 0 && history_length + (size_t)length < sizeof(history)) {
         memcpy(history + history_length, line, (size_t)length);
         history_length += (size_t)length;
@@ -123,13 +183,17 @@ void host_vblank(void)
     uint64_t now;
     int picture;
 
+    host_at = AT_VBLANK;
     picture = video_vblank();
     now = sys_time_us();
-    measure(now - resumed, picture);
+    measure(resumed == 0 ? 0 : now - resumed, picture);
     if (due == 0 || now > due + 100000)
         due = now; // too far behind to catch up
-    if (now < due)
+    if (now < due) {
+        host_at = AT_REST;
         svcSleepThread((s64)(due - now) * 1000);
+        host_at = AT_VBLANK;
+    }
     due += VBLANK_US;
     if (!aptMainLoop())
         exit(0);
@@ -139,6 +203,7 @@ void host_vblank(void)
         exit(0);
     pad_buttons = buttons();
     resumed = sys_time_us();
+    host_at = 0;
 }
 
 int main(void)
@@ -163,10 +228,12 @@ int main(void)
         printf("No sound: needs sdmc:/3ds/dspfirm.cdc\n");
     atexit(audio_exit);
     atexit(save_history);
+    mem_init();
     hw_init();
     gp1(0);
     bios_init();
     recomp_init();
+    threadCreate(profile, NULL, 4096, 0x19, -2, true);
     cpu_run(bios_load_program(), 0xFFFFFFFC);
     return 0;
 }

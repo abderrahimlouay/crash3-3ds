@@ -1,6 +1,6 @@
 // Plays the game in the interpreter and, at the first calls of each recompiled
 // function, runs it both ways from the same state and compares the results.
-#include "../psx/recomp_code.h"
+#include "../psx/recomp.h"
 
 #include <setjmp.h>
 #include <stdio.h>

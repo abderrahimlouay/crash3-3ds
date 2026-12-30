@@ -33,6 +33,9 @@ void draw_fill(s32 x, s32 y, s32 w, s32 h, u16 colour);
 void draw_vram_written(s32 x, s32 y, s32 w, s32 h); // by the CPU; may wrap
 void draw_vram_read(s32 x, s32 y, s32 w, s32 h);    // before the CPU looks at it
 
+// A whole polygon command, colours, places and texture coordinates as they come.
+// 0 if the host leaves it to draw_triangle.
+int draw_polygon(const u32* words, s32 offset_x, s32 offset_y);
 int draw_copy(s32 from_x, s32 from_y, s32 to_x, s32 to_y, s32 w, s32 h); // 0 if vram holds the source
 
 extern u64 gpu_primitives;

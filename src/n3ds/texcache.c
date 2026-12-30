@@ -1,5 +1,6 @@
 #include "texcache.h"
 #include "gpu.h"
+#include "sys.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -25,7 +26,7 @@ struct Block {
 static const uint16_t* vram;
 static uint16_t* atlas;
 static struct Block blocks[BLOCKS];
-static struct Tex slots[BLOCKS][SLOTS]; // index: block << 8 | slot
+static struct Tex slots[BLOCKS][SLOTS] __attribute__((aligned(32))); // index: block << 8 | slot
 static uint16_t buckets[HASH];
 static uint32_t versions[32][64]; // of 16x16 VRAM cells
 static uint32_t writes = 1;
@@ -114,6 +115,7 @@ static void decode(struct Tex* tex, unsigned page, unsigned clut, int u0, int v0
     uint16_t converted[256];
     uint8_t kind[256]; // 1 opaque, 2 blended
     unsigned kinds = 0;
+    unsigned seen = 0; // 4 bit colours
     unsigned i;
     int u, v;
 
@@ -131,7 +133,43 @@ static void decode(struct Tex* tex, unsigned page, unsigned clut, int u0, int v0
         uint16_t* row = tile_at(0, y) + (spread[y & 7] << 1);
         int x = tex->x;
 
-        for (u = u0; u <= u1; u++, x++) {
+        u = u0;
+        // Slots begin at a multiple of 8: whole rows of tiles.
+        if (depth == 0) {
+            for (; u + 7 <= u1; u += 8, x += 8) {
+                uint16_t* out = row + (x >> 3) * 64;
+                unsigned at = start + ((unsigned)u >> 2);
+                uint32_t bits = line[at & 1023] | (uint32_t)line[(at + 1) & 1023] << 16;
+
+                if (u & 3)
+                    bits = bits >> (u & 3) * 4 | (uint32_t)line[(at + 2) & 1023] << (32 - (u & 3) * 4);
+                seen |= 1u << (bits & 15) | 1u << (bits >> 4 & 15) | 1u << (bits >> 8 & 15) | 1u << (bits >> 12 & 15)
+                    | 1u << (bits >> 16 & 15) | 1u << (bits >> 20 & 15) | 1u << (bits >> 24 & 15) | 1u << (bits >> 28);
+                out[0] = converted[bits & 15];
+                out[1] = converted[bits >> 4 & 15];
+                out[4] = converted[bits >> 8 & 15];
+                out[5] = converted[bits >> 12 & 15];
+                out[16] = converted[bits >> 16 & 15];
+                out[17] = converted[bits >> 20 & 15];
+                out[20] = converted[bits >> 24 & 15];
+                out[21] = converted[bits >> 28];
+            }
+        } else if (depth == 1) {
+            for (; u + 7 <= u1; u += 8, x += 8) {
+                uint16_t* out = row + (x >> 3) * 64;
+                unsigned at = start + ((unsigned)u >> 1);
+                int k;
+
+                for (k = 0; k < 4; k++, out += k & 1 ? 4 : 12) {
+                    unsigned two = u & 1 ? line[(at + (unsigned)k) & 1023] >> 8 | (line[(at + (unsigned)k + 1) & 1023] & 255u) << 8 : line[(at + (unsigned)k) & 1023];
+
+                    kinds |= kind[two & 255] | kind[two >> 8];
+                    out[0] = converted[two & 255];
+                    out[1] = converted[two >> 8];
+                }
+            }
+        }
+        for (; u <= u1; u++, x++) {
             uint16_t* out = row + (x >> 3) * 64 + spread[x & 7];
 
             if (depth == 0) {
@@ -151,6 +189,8 @@ static void decode(struct Tex* tex, unsigned page, unsigned clut, int u0, int v0
             }
         }
     }
+    for (i = 0; i < 16; i++)
+        kinds |= seen >> i & 1 ? kind[i] : 0u;
     tex->has_opaque = kinds & 1;
     tex->has_blend = kinds >> 1;
     for (i = (unsigned)tex->y / 8; i <= (unsigned)(tex->y + v1 - v0) / 8; i++)
@@ -259,11 +299,7 @@ static int take_slot(int log_w, int log_h)
 
 static int log_of(int size)
 {
-    int log = 3;
-
-    while (1 << log < size)
-        log++;
-    return log;
+    return size <= 8 ? 3 : 32 - __builtin_clz((unsigned)size - 1);
 }
 
 const struct Tex* texcache_get(unsigned page, unsigned clut, int u0, int v0, int u1, int v1, enum TexVariant variant)
@@ -271,7 +307,7 @@ const struct Tex* texcache_get(unsigned page, unsigned clut, int u0, int v0, int
     int log_w = log_of(u1 - u0 + 1), log_h = log_of(v1 - v0 + 1);
     uint32_t a = (page & 0x19F) | (clut & 0x7FFF) << 9 | (uint32_t)variant << 24 | (uint32_t)(log_w - 3) << 26 | (uint32_t)(log_h - 3) << 29;
     uint32_t b = (uint32_t)u0 | (uint32_t)v0 << 8;
-    uint16_t* bucket = &buckets[bucket_of(a, b)];
+    uint16_t* bucket;
     uint32_t version;
     struct Tex* tex;
     unsigned index;
@@ -295,7 +331,8 @@ const struct Tex* texcache_get(unsigned page, unsigned clut, int u0, int v0, int
             }
             tex->checked = writes;
         }
-        tex->used = blocks[index >> 8].used = frame;
+        if (tex->used != frame)
+            tex->used = blocks[index >> 8].used = frame;
         return tex;
     }
     taken = take_slot(log_w, log_h);
@@ -312,6 +349,8 @@ const struct Tex* texcache_get(unsigned page, unsigned clut, int u0, int v0, int
     tex->live = 1;
     tex->next = *bucket;
     *bucket = (uint16_t)taken;
+    drawing_stage = STAGE_TEXTURE;
     decode(tex, page, clut, u0, v0, u1, v1, variant);
+    drawing_stage = STAGE_LIST;
     return tex;
 }

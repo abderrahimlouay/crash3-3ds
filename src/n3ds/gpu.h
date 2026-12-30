@@ -16,6 +16,8 @@ struct GpuVertex {
     uint8_t r, g, b, a;
 };
 
+// Averaging needs vertices with an alpha of 128 (255 for all others): it is then
+// the same state as opaque drawing, and both can share a batch.
 enum GpuBlend { BLEND_AVERAGE, BLEND_ADD, BLEND_SUBTRACT, BLEND_ADD_QUARTER, BLEND_OPAQUE };
 enum GpuSource { SOURCE_ATLAS, SOURCE_FRAME_0, SOURCE_FRAME_1 };
 

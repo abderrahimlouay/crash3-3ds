@@ -8,7 +8,8 @@ u16 vram[512 * 1024];
 struct GpuState gpu;
 u64 gpu_primitives;
 
-static u32 fifo[16];
+static u32 queue[16];
+static const u32* fifo = queue; // the command being carried out
 static int have, need;
 static s32 offset_x, offset_y;
 static struct {
@@ -164,7 +165,12 @@ static void execute(void)
             hw_irq(IRQ_GPU);
         }
         break;
-    case 1: polygon(); break;
+    case 1:
+        if (fifo == queue && draw_polygon(fifo, offset_x, offset_y))
+            gpu_primitives++;
+        else
+            polygon();
+        break;
     case 2:
         gpu_primitives++;
         line_command = word;
@@ -252,7 +258,7 @@ void gp0(u32 word)
     }
     if (have == 0)
         need = length_of(word);
-    fifo[have++] = word;
+    queue[have++] = word;
     if (have == need) {
         have = 0;
         execute();
@@ -261,17 +267,50 @@ void gp0(u32 word)
 
 void gpu_dma_list(u32 address)
 {
-    int limit = 0;
+    static u8 lengths[256];
+    const u8* const memory = ram;
+    int limit = 0x100000;
+    u32 i;
 
+    if (lengths[0] == 0)
+        for (i = 0; i < 256; i++)
+            lengths[i] = (u8)length_of(i << 24);
+    cpu.where |= 2;
     do {
-        u32 header = *(u32*)(ram + (address & 0x1FFFFC));
-        u32 count = header >> 24;
-        u32 i;
+        const u32* words = (const u32*)(memory + (address & 0x1FFFFC));
+        const u32 header = words[0];
+        const u32 count = header >> 24;
 
-        for (i = 1; i <= count; i++)
-            gp0(*(u32*)(ram + (address + i * 4 & 0x1FFFFC)));
-        address = header & 0xFFFFFF;
-    } while (!(address & 0x800000) && ++limit < 0x100000);
+        // Most entries are empty.
+        if (count != 0) {
+            // The list jumps around in memory: have the next command on its way.
+            __builtin_prefetch(memory + (header & 0x1FFFFC));
+            __builtin_prefetch(memory + (header & 0x1FFFFC) + 32);
+            i = 1;
+            // Whole commands straight from memory.
+            if ((address & 0x1FFFFC) + count * 4 < RAM_SIZE) {
+                while (i <= count && have == 0 && in.w == 0 && !line_open) {
+                    const u32 op = words[i] >> 24;
+                    const u32 length = lengths[op];
+
+                    if (i + length > count + 1)
+                        break;
+                    if (op >> 5 == 1 && draw_polygon(words + i, offset_x, offset_y)) {
+                        gpu_primitives++;
+                    } else {
+                        fifo = words + i;
+                        execute();
+                        fifo = queue;
+                    }
+                    i += length;
+                }
+            }
+            for (; i <= count; i++)
+                gp0(*(const u32*)(memory + (address + i * 4 & 0x1FFFFC)));
+        }
+        address = header;
+    } while (!(address & 0x800000) && --limit != 0);
+    cpu.where &= ~2u;
 }
 
 static void display(void)

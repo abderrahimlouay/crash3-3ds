@@ -25,13 +25,18 @@ struct Cpu {
     u32 pc;
     s32 left;    // cycles until hw_run() is due
     u32 sr, cause, epc;
+    u32 where; // for the profiler: the function last entered, + 1 in the GTE, + 2 drawing
     u32 gte_d[32]; // data registers
     u32 gte_c[32]; // control registers
 };
 
 extern struct Cpu cpu;
-extern u8 ram[RAM_SIZE + 16 + 1024 + 16]; // and the scratchpad
-#define scratchpad (ram + RAM_SIZE + 16)
+// Everything an address with its top byte dropped can reach: RAM first and the
+// scratchpad at 8 MB, so that recompiled code can go without checks.
+#define MEMORY_SIZE 0x1000010
+extern u8* ram;
+void mem_init(void);
+#define scratchpad (ram + 0x800000)
 
 // Memory (mem.c). Little endian hosts only.
 u32 io_read(u32 address, int size);
@@ -91,6 +96,12 @@ void gte_write_data(int index, u32 value);
 u32 gte_read_control(int index);
 void gte_write_control(int index, u32 value);
 void gte_command(u32 command);
+void gte_rtps(void); // with a 12 bit shift, lm 0
+void gte_rtpt(void);
+void gte_nclip(void);
+void gte_avsz3(void);
+void gte_avsz4(void);
+void gte_dpct(void);
 
 // Hardware (hw.c). Time only advances when cpu.left runs out.
 enum Irq { IRQ_VBLANK, IRQ_GPU, IRQ_CD, IRQ_DMA, IRQ_TIMER0, IRQ_TIMER1, IRQ_TIMER2, IRQ_SIO0, IRQ_SIO1, IRQ_SPU };

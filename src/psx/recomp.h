@@ -45,6 +45,16 @@ static inline recomp_function recomp_find(u32 pc)
     return offset < recomp_size ? recomp_table[offset >> 2] : NULL;
 }
 
+// Calls code at a computed address, which should come back to stop.
+u32 recomp_call(u32 pc, u32 stop);
+
+#ifdef __arm__
+// Recompiled code keeps two pointers in registers; this sets them.
+u32 recomp_enter(u32 pc, recomp_function function);
+#else
+static inline u32 recomp_enter(u32 pc, recomp_function function) { return function(pc); }
+#endif
+
 static inline void recomp_div(u32 s, u32 t)
 {
     if (t == 0) {

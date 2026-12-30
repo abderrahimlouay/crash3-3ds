@@ -15,6 +15,8 @@ static struct GpuVertex vertices[49152];
 static struct Batch { int first, count, frame, left, top, right, bottom; enum GpuBlend blend; enum GpuSource source; } now;
 static int used, open_;
 
+volatile unsigned drawing_stage;
+
 int gpu_init(void) { return 0; }
 void gpu_exit(void) { }
 uint16_t* gpu_atlas(void) { return atlas; }

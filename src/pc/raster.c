@@ -148,5 +148,6 @@ void draw_fill(s32 x, s32 y, s32 w, s32 h, u16 colour)
 void draw_vram_written(s32 x, s32 y, s32 w, s32 h) { }
 void draw_vram_read(s32 x, s32 y, s32 w, s32 h) { }
 #ifndef draw_triangle
+int draw_polygon(const u32* words, s32 offset_x, s32 offset_y) { return 0; }
 int draw_copy(s32 from_x, s32 from_y, s32 to_x, s32 to_y, s32 w, s32 h) { return 0; }
 #endif

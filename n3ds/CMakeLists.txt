@@ -12,10 +12,10 @@ if(NOT GENERATED)
 endif()
 file(GLOB PSX CONFIGURE_DEPENDS ${ROOT}/src/psx/*.c)
 add_executable(crash3 ${GENERATED} ${PSX}
-    ${ROOT}/src/n3ds/audio.c ${ROOT}/src/n3ds/gpu.c ${ROOT}/src/n3ds/main.c
+    ${ROOT}/src/n3ds/audio.c ${ROOT}/src/n3ds/disc.c ${ROOT}/src/n3ds/gpu.c ${ROOT}/src/n3ds/main.c
     ${ROOT}/src/n3ds/texcache.c ${ROOT}/src/n3ds/video.c)
 set_source_files_properties(${GENERATED} PROPERTIES COMPILE_OPTIONS -w)
-set_source_files_properties(${ROOT}/src/psx/spu.c ${ROOT}/src/psx/gte.c ${ROOT}/src/n3ds/video.c PROPERTIES COMPILE_OPTIONS -O3)
+set_source_files_properties(${ROOT}/src/psx/spu.c ${ROOT}/src/psx/gte.c ${ROOT}/src/n3ds/video.c ${ROOT}/src/n3ds/texcache.c PROPERTIES COMPILE_OPTIONS -O3)
 target_link_options(crash3 PRIVATE -Wl,--gc-sections)
 target_link_libraries(crash3 PRIVATE citro3d ctru m)
 

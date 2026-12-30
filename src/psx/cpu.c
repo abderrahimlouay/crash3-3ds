@@ -6,7 +6,16 @@
 #include <stdlib.h>
 
 struct Cpu cpu;
-u8 ram[RAM_SIZE + 16 + 1024 + 16];
+u8* ram;
+
+void mem_init(void)
+{
+    // Offsets from an address may point a little outside.
+    ram = calloc(1, 0x10000 + MEMORY_SIZE + 0x10000);
+    if (ram == NULL)
+        cpu_fatal("not enough memory");
+    ram += 0x10000;
+}
 u64 cpu_interpreted;
 
 _Noreturn void cpu_fatal(const char* format, ...)
@@ -60,7 +69,7 @@ void cpu_run(u32 pc, u32 stop)
         recomp_function function = recomp_find(pc);
 
         if (function != NULL)
-            pc = function(pc);
+            pc = recomp_enter(pc, function);
         else if (pc == 0xA0 || pc == 0xB0 || pc == 0xC0)
             pc = cpu_bios(pc);
         else

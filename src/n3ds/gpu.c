@@ -38,6 +38,7 @@ static int bound = -1; // enum GpuSource, or -1
 static bool frame_open;
 static bool ready;
 uint64_t gpu_waited;
+volatile unsigned drawing_stage;
 
 static void set_blend(enum GpuBlend blend)
 {
@@ -46,11 +47,6 @@ static void set_blend(enum GpuBlend blend)
     GPU_BLENDFACTOR destination = GPU_ONE;
 
     switch (blend) {
-    case BLEND_AVERAGE:
-        C3D_BlendingColor(0x80000000);
-        source = GPU_CONSTANT_ALPHA;
-        destination = GPU_CONSTANT_ALPHA;
-        break;
     case BLEND_ADD:
         break;
     case BLEND_SUBTRACT:
@@ -60,11 +56,14 @@ static void set_blend(enum GpuBlend blend)
         C3D_BlendingColor(0x40000000);
         source = GPU_CONSTANT_ALPHA;
         break;
+    case BLEND_AVERAGE:
     case BLEND_OPAQUE:
-        destination = GPU_ZERO;
+        source = GPU_SRC_ALPHA;
+        destination = GPU_ONE_MINUS_SRC_ALPHA;
         break;
     }
-    C3D_AlphaBlend(equation, GPU_BLEND_ADD, source, destination, GPU_ONE, GPU_ZERO);
+    // The alpha of what is drawn on stays 1.
+    C3D_AlphaBlend(equation, GPU_BLEND_ADD, source, destination, GPU_ONE, GPU_ONE_MINUS_SRC_ALPHA);
 }
 
 static void bind_source(enum GpuSource source);
@@ -72,9 +71,13 @@ static void bind_source(enum GpuSource source);
 static void flush_batch(void)
 {
     if (vertex_count > batch_start) {
+        const unsigned before = drawing_stage;
+
+        drawing_stage = STAGE_BATCH;
         set_blend(batch_blend);
         bind_source(batch_source);
         C3D_DrawArrays(GPU_TRIANGLES, batch_start, vertex_count - batch_start);
+        drawing_stage = before;
     }
     batch_start = vertex_count;
 }
@@ -166,7 +169,7 @@ int gpu_init(void)
     C3D_TexEnvInit(combiner);
     C3D_TexEnvSrc(combiner, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
     C3D_TexEnvFunc(combiner, C3D_RGB, GPU_MODULATE);
-    C3D_TexEnvFunc(combiner, C3D_Alpha, GPU_REPLACE);
+    C3D_TexEnvFunc(combiner, C3D_Alpha, GPU_MODULATE);
     C3D_TexEnvScale(combiner, C3D_RGB, GPU_TEVSCALE_2);
 
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
@@ -196,7 +199,9 @@ int gpu_begin(void)
     if (frame_open)
         return 0;
     from = sys_time_us();
+    drawing_stage = STAGE_BEGIN;
     C3D_FrameBegin(0);
+    drawing_stage = STAGE_LIST;
     gpu_waited += sys_time_us() - from;
     frame_open = true;
     bound = -1;
@@ -220,6 +225,7 @@ static void end_frame(void)
 void gpu_target(int frame, int left, int top, int right, int bottom)
 {
     flush_batch();
+    drawing_stage = STAGE_TARGET;
     C3D_FrameDrawOn(frame_targets[frame]);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, projection_uniform, 2.0f / (16 * FRAME_W), 0, 0, -1);
     C3D_FVUnifSet(GPU_VERTEX_SHADER, projection_uniform + 1, 0, 2.0f / (16 * FRAME_H), 0, -1);
@@ -228,6 +234,7 @@ void gpu_target(int frame, int left, int top, int right, int bottom)
         C3D_SetScissor(GPU_SCISSOR_NORMAL, left, top, right, bottom);
     else
         C3D_SetScissor(GPU_SCISSOR_NORMAL, FRAME_W - 1, FRAME_H - 1, FRAME_W, FRAME_H);
+    drawing_stage = STAGE_LIST;
 }
 
 struct GpuVertex* gpu_triangles(enum GpuBlend blend, enum GpuSource source, int count)
@@ -236,6 +243,8 @@ struct GpuVertex* gpu_triangles(enum GpuBlend blend, enum GpuSource source, int 
 
     if (vertex_count + count > MAX_VERTICES - 6 * 8) // some left for pictures
         return NULL;
+    if (blend == BLEND_AVERAGE)
+        blend = BLEND_OPAQUE;
     if (blend != batch_blend || source != batch_source) {
         flush_batch();
         batch_blend = blend;

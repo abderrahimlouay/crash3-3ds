@@ -142,6 +142,7 @@ int main(int argc, char** argv)
     gpu_init();
     video_init();
 #endif
+    mem_init();
     hw_init();
     gp1(0);
     bios_init();

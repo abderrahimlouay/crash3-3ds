@@ -4,7 +4,16 @@
 #include <string.h>
 
 static u8 memory[0x80000];
-static u16 regs[0x200];
+static u16 regs[0x200]; // as the mixer sees them
+
+// Writes wait in a ring until the next step is mixed, so that the game never
+// waits for the mixer, which may run in another thread.
+#define RING 2048
+static struct { u16 n, value; } ring[RING];
+static u32 ring_in, ring_out;
+static u16 written[0x200]; // as the game sees them
+static u32 starting;       // voices with a start in the ring...
+static u32 started_by;     // ...until it has been read up to here
 
 enum Phase { OFF, ATTACK, DECAY, SUSTAIN, RELEASE };
 struct Voice {
@@ -29,22 +38,6 @@ static s32 noise = 1;
 #define MAIN(a) REG(0x1F801000 + (a))
 
 static s32 clamp16(s32 v) { return v < -32768 ? -32768 : v > 32767 ? 32767 : v; }
-
-static u32 read_register(u32 address)
-{
-    u32 n = (address - 0x1F801C00) / 2;
-
-    if (address >= 0x1F801C00 + sizeof(regs))
-        return 0;
-    if (n < 24 * 8 && (n & 7) == 6)
-        return (u32)voices[n / 8].level;
-    switch (address) {
-    case 0x1F801D9C: return endx & 0xFFFF;
-    case 0x1F801D9E: return endx >> 16;
-    case 0x1F801DAE: return MAIN(0xDAA) & 0x3F;
-    }
-    return regs[n];
-}
 
 static void key_on(u32 mask)
 {
@@ -106,7 +99,13 @@ static void write_register(u32 address, u32 value)
 static void dma_transfer(u32 address, u32 words, int from_ram)
 {
     u32 bytes = words * 4;
+    u32 from = address & (RAM_SIZE - 1), to = transfer & 0x7FFFF;
 
+    if (from + bytes <= RAM_SIZE && to + bytes <= sizeof(memory)) {
+        memcpy(from_ram ? memory + to : ram + from, from_ram ? ram + from : memory + to, bytes);
+        transfer += bytes;
+        return;
+    }
     for (; bytes > 0; bytes--, address++, transfer++) {
         if (from_ram)
             memory[transfer & 0x7FFFF] = ram[address & (RAM_SIZE - 1)];
@@ -115,27 +114,67 @@ static void dma_transfer(u32 address, u32 words, int from_ram)
     }
 }
 
-// Sound may be mixed in another thread.
+// Carries out the waiting writes. With the audio lock held.
+static void drain(void)
+{
+    u32 end = __atomic_load_n(&ring_in, __ATOMIC_ACQUIRE);
+    u32 at = ring_out;
+
+    for (; at != end; at++)
+        write_register(0x1F801C00 + ring[at % RING].n * 2u, ring[at % RING].value);
+    __atomic_store_n(&ring_out, at, __ATOMIC_RELEASE);
+}
+
+static void drain_now(void)
+{
+    host_audio_lock();
+    drain();
+    host_audio_unlock();
+}
+
 u32 spu_read(u32 address)
 {
-    u32 value;
+    u32 n = (address - 0x1F801C00) / 2;
 
-    host_audio_lock();
-    value = read_register(address);
-    host_audio_unlock();
-    return value;
+    if (n >= 0x200)
+        return 0;
+    if (n < 24 * 8 && (n & 7) == 6) {
+        if (starting != 0 && (s32)(__atomic_load_n(&ring_out, __ATOMIC_ACQUIRE) - started_by) >= 0)
+            starting = 0;
+        return starting >> n / 8 & 1 ? 0 : (u32)voices[n / 8].level;
+    }
+    switch (address) {
+    case 0x1F801D9C: drain_now(); return endx & 0xFFFF;
+    case 0x1F801D9E: drain_now(); return endx >> 16;
+    case 0x1F801DAE: return written[(0x1F801DAA - 0x1F801C00) / 2] & 0x3F;
+    }
+    return written[n];
 }
 
 void spu_write(u32 address, u32 value)
 {
-    host_audio_lock();
-    write_register(address, value);
-    host_audio_unlock();
+    u32 n = (address - 0x1F801C00) / 2;
+
+    if (n >= 0x200)
+        return;
+    written[n] = (u16)value;
+    if (ring_in - __atomic_load_n(&ring_out, __ATOMIC_ACQUIRE) == RING)
+        drain_now();
+    ring[ring_in % RING].n = (u16)n;
+    ring[ring_in % RING].value = (u16)value;
+    __atomic_store_n(&ring_in, ring_in + 1, __ATOMIC_RELEASE);
+    if (address == 0x1F801D88 || address == 0x1F801D8A) {
+        if ((s32)(__atomic_load_n(&ring_out, __ATOMIC_ACQUIRE) - started_by) >= 0)
+            starting = 0;
+        starting |= address == 0x1F801D88 ? value & 0xFFFF : value << 16;
+        started_by = ring_in;
+    }
 }
 
 void spu_dma(u32 address, u32 words, int from_ram)
 {
     host_audio_lock();
+    drain();
     dma_transfer(address, words, from_ram);
     host_audio_unlock();
 }
@@ -230,7 +269,15 @@ static s16* cell(u32 offset)
 
     if (size == 0)
         size = 2;
-    return (s16*)(memory + ((base + at % size) & 0x7FFFE));
+    // Almost always one turn at most, and the 3DS divides slowly.
+    if ((s32)at < 0)
+        at += size;
+    if (at >= size) {
+        at -= size;
+        if (at >= size)
+            at %= size;
+    }
+    return (s16*)(memory + ((base + at) & 0x7FFFE));
 }
 #define RV(n) ((s32)(s16)MAIN(0xDC0 + (n) * 2))
 #define RA(n) ((u32)MAIN(0xDC0 + (n) * 2) * 8)
@@ -271,85 +318,120 @@ static void reverb(s32 left, s32 right, s32* out_left, s32* out_right)
     *out_right = MUL(out[1], (s16)MAIN(0xD86));
 }
 
-void spu_mix(s16* out, int frames)
+// One voice for a whole step. others: the samples of the voice before, for pitch modulation.
+static void mix_voice(int i, int frames, s32* restrict left, s32* restrict right, s32* restrict echo_left, s32* restrict echo_right,
+    const s32* noises, const s32* others, s32* mine)
 {
+    struct Voice* v = &voices[i];
+    const s32 volume_left = volume(VREG(i, 0)), volume_right = volume(VREG(i, 1));
+    const u32 low = VREG(i, 4), high = VREG(i, 5), pitch = VREG(i, 2);
+    int f;
+
+    for (f = 0; f < frames; f++) {
+        s32 sample, l, r;
+        u32 step = pitch;
+
+        if (v->envelope == OFF)
+            break;
+        if (!v->loaded) {
+            decode(v, i);
+            v->loaded = 1;
+        }
+        if (noises != NULL) {
+            sample = noises[f];
+        } else {
+            const s16* p = v->pcm + 2 + (v->phase >> 12);
+
+            sample = p[0] + ((p[1] - p[0]) * (s32)(v->phase & 0xFFF) >> 12);
+        }
+        sample = sample * v->level >> 15;
+        l = sample * volume_left >> 15;
+        r = sample * volume_right >> 15;
+        left[f] += l;
+        right[f] += r;
+        if (echo_left != NULL) {
+            echo_left[f] += l;
+            echo_right[f] += r;
+        }
+        if (others != NULL)
+            step = (u32)((s32)(s16)step * (others[f] + 0x8000) >> 15) & 0xFFFF;
+        v->phase += step > 0x4000 ? 0x4000 : step;
+        if (mine != NULL)
+            mine[f] = sample;
+        if (v->wait > 0)
+            v->wait--;
+        else
+            envelope(v, low, high);
+        while (v->phase >= 28 << 12) {
+            v->phase -= 28 << 12;
+            decode(v, i);
+        }
+    }
+    if (mine != NULL)
+        for (; f < frames; f++)
+            mine[f] = 0;
+}
+
+#define STEP 128
+
+static void mix_step(s16* out, const s16* cd, int frames)
+{
+    static s32 left[STEP], right[STEP], echo_left[STEP], echo_right[STEP], noises[STEP], samples[2][STEP];
     static s32 wet_left, wet_right;
     static int odd;
-    s16 cd[2 * 2048];
-    u32 pitch_mod = MAIN(0xD90) | (u32)MAIN(0xD92) << 16;
-    u32 noise_on = MAIN(0xD94) | (u32)MAIN(0xD96) << 16;
-    u32 echo_on = MAIN(0xD98) | (u32)MAIN(0xD9A) << 16;
-    u16 control = MAIN(0xDAA);
+    const u32 pitch_mod = (MAIN(0xD90) | (u32)MAIN(0xD92) << 16) & 0xFFFFFE;
+    const u32 noise_on = MAIN(0xD94) | (u32)MAIN(0xD96) << 16;
+    const u32 echo_on = MAIN(0xD98) | (u32)MAIN(0xD9A) << 16;
+    const u16 control = MAIN(0xDAA);
+    const s32 main_left = volume(MAIN(0xD80)), main_right = volume(MAIN(0xD82));
     int f, i;
 
-    cd_audio(cd, frames);
     for (f = 0; f < frames; f++) {
-        s32 left = 0, right = 0, echo_left = 0, echo_right = 0, previous = 0;
-
         noise_timer += 4 + (control >> 8 & 3);
         if (noise_timer >= (0x20000u >> (control >> 10 & 15))) {
             noise_timer = 0;
             noise = (s16)(noise << 1 | (((noise >> 15) ^ (noise >> 12) ^ (noise >> 11) ^ (noise >> 10) ^ 1) & 1));
         }
-        for (i = 0; i < 24; i++) {
-            struct Voice* v = &voices[i];
-            u32 step;
-            s32 sample, l, r;
+        noises[f] = noise;
+        left[f] = right[f] = echo_left[f] = echo_right[f] = 0;
+    }
+    for (i = 0; i < 24; i++) {
+        int echo = echo_on >> i & 1, needed = pitch_mod >> (i + 1) & 1;
 
-            if (v->envelope == OFF) {
-                previous = 0;
-                continue;
-            }
-            if (!v->loaded) {
-                decode(v, i);
-                v->loaded = 1;
-            }
-            if (noise_on >> i & 1) {
-                sample = noise;
-            } else {
-                const s16* p = v->pcm + 2 + (v->phase >> 12);
-                s32 t = (s32)(v->phase & 0xFFF);
+        if (voices[i].envelope == OFF && !needed)
+            continue;
+        mix_voice(i, frames, left, right, echo ? echo_left : NULL, echo ? echo_right : NULL, noise_on >> i & 1 ? noises : NULL,
+            pitch_mod >> i & 1 ? samples[~i & 1] : NULL, needed ? samples[i & 1] : NULL);
+    }
+    for (f = 0; f < frames; f++) {
+        s32 l = left[f], r = right[f];
 
-                sample = p[0] + ((p[1] - p[0]) * t >> 12);
-            }
-            sample = sample * v->level >> 15;
-            l = sample * volume(VREG(i, 0)) >> 15;
-            r = sample * volume(VREG(i, 1)) >> 15;
-            left += l;
-            right += r;
-            if (echo_on >> i & 1) {
-                echo_left += l;
-                echo_right += r;
-            }
-            step = VREG(i, 2);
-            if (i > 0 && (pitch_mod >> i & 1))
-                step = (u32)((s32)(s16)step * (previous + 0x8000) >> 15) & 0xFFFF;
-            step = step > 0x4000 ? 0x4000 : step;
-            v->phase += step;
-            previous = sample;
-            envelope(v, VREG(i, 4), VREG(i, 5));
-            while (v->phase >= 28 << 12) {
-                v->phase -= 28 << 12;
-                decode(v, i);
-            }
-        }
         if (control & 1) {
-            s32 l = cd[f * 2] * (s16)MAIN(0xDB0) >> 15, r = cd[f * 2 + 1] * (s16)MAIN(0xDB2) >> 15;
+            s32 cl = cd[f * 2] * (s16)MAIN(0xDB0) >> 15, cr = cd[f * 2 + 1] * (s16)MAIN(0xDB2) >> 15;
 
-            left += l;
-            right += r;
+            l += cl;
+            r += cr;
             if (control & 4) {
-                echo_left += l;
-                echo_right += r;
+                echo_left[f] += cl;
+                echo_right[f] += cr;
             }
         }
         if (!(control & 0x4000))
-            left = right = 0;
+            l = r = 0;
         if (odd ^= 1)
-            reverb(clamp16(echo_left), clamp16(echo_right), &wet_left, &wet_right);
-        left = clamp16(left + wet_left) * volume(MAIN(0xD80)) >> 15;
-        right = clamp16(right + wet_right) * volume(MAIN(0xD82)) >> 15;
-        out[f * 2] = (s16)clamp16(left);
-        out[f * 2 + 1] = (s16)clamp16(right);
+            reverb(clamp16(echo_left[f]), clamp16(echo_right[f]), &wet_left, &wet_right);
+        out[f * 2] = (s16)clamp16(clamp16(l + wet_left) * main_left >> 15);
+        out[f * 2 + 1] = (s16)clamp16(clamp16(r + wet_right) * main_right >> 15);
     }
+}
+
+void spu_mix(s16* out, int frames)
+{
+    static s16 cd[2 * 2048];
+    int at;
+
+    drain();
+    cd_audio(cd, frames);
+    for (at = 0; at < frames; at += STEP)
+        mix_step(out + at * 2, cd + at * 2, frames - at < STEP ? frames - at : STEP);
 }

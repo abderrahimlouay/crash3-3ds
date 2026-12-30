@@ -52,7 +52,13 @@ def read_program(path):
 
 
 # The loop that waits for the vertical blank: skip to the next event instead.
-IDLE = {0x8004B57C}
+# (vertical blank, data from the disc)
+IDLE = {0x8004B57C, 0x800140F0}
+
+# Functions that use the hardware's registers: the libraries, and these. The PC
+# build stops with a message when one is missing.
+LIBRARIES = 0x80045800
+HARDWARE = set()
 
 
 class Op:
@@ -346,6 +352,7 @@ class Writer:
         self.seen, self.labels = program.functions[entry]
         self.labels = {a for a in self.labels if a in self.seen}
         self.members = program.group.get(entry)
+        self.hardware = entry >= LIBRARIES or entry in HARDWARE or bool(self.members and self.members & HARDWARE)
         self.lines = []
         self.used = 0
         for a in self.seen:
@@ -481,6 +488,7 @@ class Writer:
         s, t, sh = r(o.rs), r(o.rt), o.w >> 6 & 31
         address = '%s + %d' % (s, o.imm) if o.imm else s
         address = address.replace('+ -', '- ')
+        place = '%s, %d' % (s, o.imm) if o.rs else '0x%Xu, 0' % (o.imm & 0xFFFFFFFF)
         if o.rs == 0:
             address = '0x%Xu' % (o.imm & 0xFFFFFFFF)
         u = o.w & 0xFFFF
@@ -495,18 +503,18 @@ class Writer:
         if o.op == 16:
             return 'recomp_mfc0(%d)' % o.rd
         if o.op == 18:
-            return 'gte_read_%s(%d)' % ('data' if o.rs == 0 else 'control', o.rd)
+            return 'recomp_mfc2(%d)' % o.rd if o.rs == 0 else 'recomp_cfc2(%d)' % o.rd
         return {
             8: address, 9: address, 10: '(s32)%s < %d' % (s, o.imm), 11: '(u32)%s < 0x%Xu' % (s, o.imm & 0xFFFFFFFF),
             12: '%s & 0x%X' % (s, u), 13: '%s | 0x%X' % (s, u), 14: '%s ^ 0x%X' % (s, u), 15: '0x%Xu' % (u << 16),
-            32: '(u32)(s32)(s8)READ8(%s)' % address, 33: '(u32)(s32)(s16)READ16(%s)' % address, 34: 'read_left(%s, %s)' % (address, t),
-            35: 'READ32(%s)' % address, 36: 'READ8(%s)' % address, 37: 'READ16(%s)' % address, 38: 'read_right(%s, %s)' % (address, t),
+            32: '(u32)(s32)(s8)READ8(%s)' % place, 33: '(u32)(s32)(s16)READ16(%s)' % place, 34: 'READ_LEFT(%s, %s)' % (place, t),
+            35: 'READ32(%s)' % place, 36: 'READ8(%s)' % place, 37: 'READ16(%s)' % place, 38: 'READ_RIGHT(%s, %s)' % (place, t),
         }[o.op]
 
     def effect(self, o):
         """An instruction without a register result, or None."""
         s, t = r(o.rs), r(o.rt)
-        address = '0x%Xu' % (o.imm & 0xFFFFFFFF) if o.rs == 0 else '%s + %d' % (s, o.imm) if o.imm >= 0 else '%s - %d' % (s, -o.imm)
+        place = '%s, %d' % (s, o.imm) if o.rs else '0x%Xu, 0' % (o.imm & 0xFFFFFFFF)
         if o.op == 0:
             return {
                 13: 'recomp_break(0x%Xu);' % o.pc,
@@ -519,12 +527,14 @@ class Writer:
             return {4: 'recomp_mtc0(%d, %s);' % (o.rd, t), 16: 'recomp_rfe();'}.get(o.rs)
         if o.op == 18:
             if o.rs & 16:
-                return 'gte_command(0x%Xu);' % (o.w & 0x1FFFFFF)
-            return {4: 'gte_write_data(%d, %s);' % (o.rd, t), 6: 'gte_write_control(%d, %s);' % (o.rd, t)}.get(o.rs)
+                direct = {1: 'gte_rtps();', 0x30: 'gte_rtpt();', 0x2A: 'gte_dpct();'}.get(o.w & 63) if o.w >> 19 & 1 and not o.w >> 10 & 1 else None
+                direct = {6: 'gte_nclip();', 0x2D: 'gte_avsz3();', 0x2E: 'gte_avsz4();'}.get(o.w & 63, direct)
+                return direct or 'gte_command(0x%Xu);' % (o.w & 0x1FFFFFF)
+            return {4: 'recomp_mtc2(%d, %s);' % (o.rd, t), 6: 'recomp_ctc2(%d, %s);' % (o.rd, t)}.get(o.rs)
         return {
-            40: 'WRITE8(%s, %s);' % (address, t), 41: 'WRITE16(%s, %s);' % (address, t), 42: 'write_left(%s, %s);' % (address, t),
-            43: 'WRITE32(%s, %s);' % (address, t), 46: 'write_right(%s, %s);' % (address, t),
-            50: 'gte_write_data(%d, READ32(%s));' % (o.rt, address), 58: 'WRITE32(%s, gte_read_data(%d));' % (address, o.rt),
+            40: 'WRITE8(%s, %s);' % (place, t), 41: 'WRITE16(%s, %s);' % (place, t), 42: 'WRITE_LEFT(%s, %s);' % (place, t),
+            43: 'WRITE32(%s, %s);' % (place, t), 46: 'WRITE_RIGHT(%s, %s);' % (place, t),
+            50: 'recomp_mtc2(%d, READ32(%s));' % (o.rt, place), 58: 'WRITE32(%s, recomp_mfc2(%d));' % (place, o.rt),
         }.get(o.op)
 
     def simple(self, o):
@@ -554,7 +564,10 @@ class Writer:
         addresses = self.blocks[label]
         self.lines.append('L%x:' % label)
         count = len(addresses) + (1 if self.p.at(addresses[-1]).flow else 0)
-        self.put('cpu.left -= %d;' % (count * 2))
+        if self.cost[label]:
+            self.put('cpu.left -= %d;' % self.cost[label])
+        if label == self.entry or self.is_entry(label) and label in self.p.owner:
+            self.put('PROFILE(0x%X);' % label)
         pending = None  # register whose load lands after the next instruction
         for a in addresses:
             o = self.p.at(a)
@@ -663,7 +676,22 @@ class Writer:
             else:
                 self.put('return pc;')
 
+    def costs(self):
+        """Cycles by block. Those of a block with a single way in are charged on the way."""
+        self.cost = {b: 2 * (len(l) + (1 if self.p.at(l[-1]).flow else 0)) for b, l in self.blocks.items()}
+        ways = {b: [] for b in self.blocks}
+        nexts = {b: self.after(l) for b, l in self.blocks.items()}
+        for b, (to, _) in nexts.items():
+            for n in to:
+                ways[n].append(b)
+        for b in sorted(self.blocks, reverse=True):
+            if b != self.entry and not self.is_entry(b) and len(ways[b]) == 1 and ways[b][0] < b:
+                before = ways[b][0]
+                self.cost[before] += self.cost[b] // (len(nexts[before][0]) + nexts[before][1])
+                self.cost[b] = 0
+
     def write(self):
+        self.costs()
         entries = [a for a in sorted(self.labels) if a == self.entry or self.is_entry(a)]
         self.lines = []
         for label in self.blocks:
@@ -675,6 +703,10 @@ class Writer:
         if names:
             out.append('    u32 %s;' % ', '.join(names))
         text = '\n'.join(body)
+        if self.hardware:
+            for size in ('8', '16', '32', '_LEFT', '_RIGHT'):
+                text = text.replace('READ%s(' % size, 'slow_read%s(' % size.lower()).replace('WRITE%s(' % size, 'slow_write%s(' % size.lower())
+            body = text.split('\n')
         if 'late' in text:
             out.append('    u32 late;')
         if 'taken' in text:

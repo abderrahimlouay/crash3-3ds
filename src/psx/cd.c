@@ -30,13 +30,14 @@ static int fifo_at, fifo_size;
 static u8 volume[4] = { 0x80, 0, 0x80, 0 }, next_volume[4] = { 0x80, 0, 0x80, 0 };
 static int muted;
 
-int disc_open(const char* path)
+// The 3DS has its own (src/n3ds/disc.c).
+__attribute__((weak)) int disc_open(const char* path)
 {
     image = fopen(path, "rb");
     return image != NULL;
 }
 
-int disc_sector(u32 lba, u8* raw)
+__attribute__((weak)) int disc_sector(u32 lba, u8* raw)
 {
     memset(raw, 0, 2352);
     return fseek(image, (long)lba * 2352, SEEK_SET) == 0 && fread(raw, 2352, 1, image) == 1;
@@ -346,10 +347,11 @@ void cd_read_event(void)
     disc_sector(head_lba++, raw);
     hw_schedule(EVENT_CD_READ, sector_cycles());
     if ((mode & 0x40) && (raw[18] & 0x44) == 0x44) {
-        if (!(mode & 8) || (raw[16] == filter_file && raw[17] == filter_channel))
+        if (!(mode & 8) || (raw[16] == filter_file && raw[17] == filter_channel)) {
             host_audio_lock();
             xa_sector(raw);
             host_audio_unlock();
+        }
         return;
     }
     if ((mode & 8) && (raw[18] & 0x44) == 0x44)

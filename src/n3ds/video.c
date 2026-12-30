@@ -6,6 +6,7 @@
 #include "video.h"
 #include "../psx/gpu.h"
 #include "gpu.h"
+#include "sys.h"
 #include "texcache.h"
 
 #include <string.h>
@@ -17,6 +18,7 @@
 #define draw_fill slow_fill
 #define draw_vram_written slow_written
 #define draw_vram_read slow_read
+#define draw_polygon slow_polygon
 #include "../pc/raster.c"
 #undef draw_triangle
 #undef draw_rectangle
@@ -24,6 +26,7 @@
 #undef draw_fill
 #undef draw_vram_written
 #undef draw_vram_read
+#undef draw_polygon
 
 static struct {
     int valid, frame, left, top, right, bottom;
@@ -95,7 +98,7 @@ static void put(enum GpuBlend blend, enum GpuSource source, const struct GpuPoin
             v->u = (s16)(p[i]->u * 16 + du + 4);
             v->v = (s16)(p[i]->v * 16 + dv + 4);
         }
-        v->a = 255;
+        v->a = blend == BLEND_AVERAGE ? 128 : 255;
     }
 }
 
@@ -134,6 +137,7 @@ void draw_triangle(const struct GpuPoint* a, const struct GpuPoint* b, const str
     if (right - left > 1023 || bottom - top > 511 || right < gpu.left || left > gpu.right || bottom < gpu.top || top > gpu.bottom)
         return;
     if (!aim()) {
+        drawing_stage = STAGE_SHADOW;
         if (flags == 0)
             flat_triangle(a, b, c);
         else
@@ -141,6 +145,7 @@ void draw_triangle(const struct GpuPoint* a, const struct GpuPoint* b, const str
         texcache_touch(left < gpu.left ? gpu.left : left, top < gpu.top ? gpu.top : top,
             (right > gpu.right ? gpu.right : right) - (left < gpu.left ? gpu.left : left) + 1,
             (bottom > gpu.bottom ? gpu.bottom : bottom) - (top < gpu.top ? gpu.top : top) + 1);
+        drawing_stage = STAGE_LIST;
         return;
     }
     if (!(flags & DRAW_TEXTURED)) {
@@ -172,6 +177,140 @@ void draw_triangle(const struct GpuPoint* a, const struct GpuPoint* b, const str
         }
         if (!translucent || tex->has_blend)
             put(blend, SOURCE_ATLAS, p, flags, (tex->x - u0) * 16, (tex->y - v0) * 16);
+    }
+}
+
+static void put_words(enum GpuBlend blend, int parts, const u32* place, const u32* colour, const u32* texel, u32 delta)
+{
+    const u32 alpha = blend == BLEND_AVERAGE ? 0x80000000 : 0xFF000000;
+    int part, i;
+
+    for (part = 0; part < 2; part++) {
+        u32* v;
+
+        if (!(parts >> part & 1))
+            continue;
+        v = (u32*)gpu_triangles(blend, SOURCE_ATLAS, 3);
+        if (v == NULL) {
+            video_missed++;
+            return;
+        }
+        video_triangles++;
+        for (i = part; i < part + 3; i++, v += 3) {
+            u32 t = texel[i];
+
+            v[0] = place[i];
+            v[1] = (t + delta & 0xFFFF) | ((t & 0xFFFF0000) + (delta & 0xFFFF0000));
+            v[2] = colour[i] | alpha;
+        }
+    }
+}
+
+// The usual case of all this, straight from the command to vertices.
+static inline __attribute__((always_inline)) int polygon_kind(const u32* words, s32 offset_x, s32 offset_y, const int count, const int textured, const int smooth)
+{
+    const u32 op = words[0] >> 24;
+    const int step = 1 + textured + smooth;
+    const struct Tex* tex = NULL;
+    const struct Tex* solid = NULL;
+    enum GpuBlend blend = BLEND_OPAQUE;
+    s32 x[4], y[4];
+    u32 place[4], colour[4], texel[4];
+    u32 delta = 8 | 8 << 16, solid_delta = 0; // the white corner
+    int blended = 1;
+    s32 left;
+    int i, part;
+
+    if (gpu.bottom >= FRAME_H)
+        return 0;
+    if (textured) {
+        u32 page = (gpu.page & ~0x9FFu) | (words[2 + step] >> 16 & 0x9FF);
+
+        if ((page >> 7 & 3) >= 2)
+            return 0;
+        gpu.page = page;
+        gpu.clut = words[2] >> 16;
+    }
+    aim();
+    left = target.frame * FRAME_W;
+    for (i = 0; i < count; i++) {
+        u32 word = words[1 + i * step];
+
+        x[i] = ((s32)(word << 21) >> 21) + offset_x;
+        y[i] = ((s32)(word << 5) >> 21) + offset_y;
+    }
+    part = 0;
+    // Which of the two triangles can be seen
+    for (i = 0; i <= count - 3; i++) {
+        s32 x0 = min3(x[i], x[i + 1], x[i + 2]), x1 = max3(x[i], x[i + 1], x[i + 2]);
+        s32 y0 = min3(y[i], y[i + 1], y[i + 2]), y1 = max3(y[i], y[i + 1], y[i + 2]);
+
+        if (!(x1 - x0 > 1023 || y1 - y0 > 511 || x1 < gpu.left || x0 > gpu.right || y1 < gpu.top || y0 > gpu.bottom))
+            part |= 1 << i;
+    }
+    if (part == 0)
+        return 1;
+    if (op & 2)
+        blend = (enum GpuBlend)(gpu.page >> 5 & 3);
+    if (textured) {
+        u32 raw = op & 1;
+        int u0 = 255, v0 = 255, u1 = 0, v1 = 0;
+
+        for (i = 0; i < count; i++) {
+            u32 word = words[2 + i * step];
+            int u = word & 255, v = word >> 8 & 255;
+
+            texel[i] = (u32)u << 4 | (u32)v << 20;
+            colour[i] = raw ? 0x808080 : words[smooth ? i * step : 0] & 0xFFFFFF;
+            u0 = u < u0 ? u : u0;
+            u1 = u > u1 ? u : u1;
+            v0 = v < v0 ? v : v0;
+            v1 = v > v1 ? v : v1;
+        }
+        tex = texcache_get(gpu.page, gpu.clut, u0, v0, u1, v1, op & 2 ? TEX_BLEND : TEX_ALL);
+        if (tex == NULL) {
+            video_missed++;
+            return 1;
+        }
+        // Texel u, v of the page is at u + delta. A quarter in, so that rounding
+        // never reaches the texel before.
+#define DELTA(tex) (((u32)(((tex)->x - u0) * 16 + 4) & 0xFFFF) | (u32)(((tex)->y - v0) * 16 + 4) << 16)
+        delta = DELTA(tex);
+        blended = !(op & 2) || tex->has_blend;
+        if ((op & 2) && tex->has_opaque) {
+            solid = texcache_get(gpu.page, gpu.clut, u0, v0, u1, v1, TEX_OPAQUE);
+            if (solid != NULL)
+                solid_delta = DELTA(solid);
+        }
+    } else {
+        for (i = 0; i < count; i++) {
+            // Without a texture 255 is white, but the GPU doubles colours.
+            colour[i] = words[smooth ? i * step : 0] >> 1 & 0x7F7F7F;
+            texel[i] = 0;
+        }
+    }
+    for (i = 0; i < count; i++)
+        place[i] = ((u32)((x[i] - left) * 16) & 0xFFFF) | (u32)(y[i] * 16) << 16;
+    // Opaque texels first, then the others over them
+    if (solid != NULL)
+        put_words(BLEND_OPAQUE, part, place, colour, texel, solid_delta);
+    if (blended)
+        put_words(blend, part, place, colour, texel, delta);
+    return 1;
+}
+
+int draw_polygon(const u32* words, s32 offset_x, s32 offset_y)
+{
+    // A copy of the code for each kind
+    switch (words[0] >> 26 & 7) {
+    case 0: return polygon_kind(words, offset_x, offset_y, 3, 0, 0);
+    case 1: return polygon_kind(words, offset_x, offset_y, 3, 1, 0);
+    case 2: return polygon_kind(words, offset_x, offset_y, 4, 0, 0);
+    case 3: return polygon_kind(words, offset_x, offset_y, 4, 1, 0);
+    case 4: return polygon_kind(words, offset_x, offset_y, 3, 0, 1);
+    case 5: return polygon_kind(words, offset_x, offset_y, 3, 1, 1);
+    case 6: return polygon_kind(words, offset_x, offset_y, 4, 0, 1);
+    default: return polygon_kind(words, offset_x, offset_y, 4, 1, 1);
     }
 }
 
@@ -218,9 +357,11 @@ void draw_line(const struct GpuPoint* a, const struct GpuPoint* b, int flags)
 
 void draw_fill(s32 x, s32 y, s32 w, s32 h, u16 colour)
 {
+    drawing_stage = STAGE_FILL;
     slow_fill(x, y >= FRAME_H ? y : FRAME_H, w, y >= FRAME_H ? h : y + h - FRAME_H, colour);
     if (y + h > FRAME_H)
         texcache_touch(x, y >= FRAME_H ? y : FRAME_H, w, h);
+    drawing_stage = STAGE_LIST;
     if (y < FRAME_H) {
         // Fills ignore the drawing area.
         struct GpuState saved = gpu;

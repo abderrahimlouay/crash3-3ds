@@ -93,10 +93,20 @@ static u32 timer_rate(int i) // cycles per count
 
 static u32 timer_value(int i)
 {
-    u64 count = (hw_now() - timers[i].base) / timer_rate(i);
+    const u64 cycles = hw_now() - timers[i].base;
+    const u32 rate = timer_rate(i);
+    u64 count;
+
+    // The 3DS divides slowly, 64 bits even more so.
+    if (rate == 1)
+        count = cycles;
+    else if (rate == 8)
+        count = cycles >> 3;
+    else
+        count = cycles >> 32 == 0 ? (u32)cycles / rate : cycles / rate;
 
     if ((timers[i].mode & 8) && timers[i].target != 0)
-        return (u32)(count % (timers[i].target + 1));
+        return count <= timers[i].target ? (u32)count : count >> 32 == 0 ? (u32)count % (timers[i].target + 1) : (u32)(count % (timers[i].target + 1));
     return (u32)(count & 0xFFFF);
 }
 
