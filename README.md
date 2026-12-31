@@ -11,10 +11,20 @@ Early work in progress.
 | | |
 |---|---|
 | PC test build | Intro, title screen, new game, warp room and Toad Village work |
-| 3DS build | Runs in the Azahar emulator up to a level; **not yet confirmed on a real console**, speed there unknown |
+| 3DS build | Runs on a real Old 3DS, but not yet at full speed (see below) |
 | Sound | Written, not yet checked by ear |
 | Saving | Written, not yet tested |
 | Other levels | Not yet tested |
+
+Speed while playing, measured on an Old 3DS. 100% is the speed of the European PlayStation version:
+
+| Test | Median speed |
+|---|---|
+| 1 | 53% |
+| 2 | 71% |
+| 3 | 89% (about 82% in busy 3D views) |
+
+The current code has further speed changes that have not been measured on the console yet.
 
 Known problems: the swirl shown when entering a level is too bright, and the picture is 4:3 with black bars.
 
@@ -54,7 +64,7 @@ You need a 3DS with custom firmware and the Homebrew Launcher. Copy to the SD ca
 | B / A / Y / X | Cross / Circle / Square / Triangle |
 | D-pad or circle pad | D-pad |
 | L / R | L1 / R1 |
-| START + SELECT | Leave, and save speed measurements to `perf.txt` |
+| START + SELECT | Leave, and save speed measurements to `perf.txt` (also saved every 15 seconds) |
 
 ## Running on a PC
 
